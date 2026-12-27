@@ -4,217 +4,388 @@ const cors = require('cors');
 
 const app = express();
 
+// ============================================================================
+// Configuration & Startup Validation
+// ============================================================================
+const PORT = Number(process.env.PORT) || 3000;
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const OPTIMA_BASE_URL = (process.env.OPTIMA_BASE_URL || 'https://optimapaybridge.co.ke/api/v1').replace(/\/+$/, '');
+const OPTIMA_API_KEY = process.env.OPTIMA_API_KEY || '';
+const DEFAULT_PAYMENT_ACCOUNT_ID = Number(process.env.OPTIMA_PAYMENT_ACCOUNT_ID);
+const OPTIMA_TIMEOUT_MS = Number(process.env.OPTIMA_TIMEOUT_MS) || 45000;
+
+if (!OPTIMA_API_KEY || OPTIMA_API_KEY === 'your_actual_api_key_here') {
+  console.warn('[WARN] OPTIMA_API_KEY is missing or still set to placeholder.');
+}
+
+// ============================================================================
+// Optional In-Memory Cache (Backup metadata; live truth comes from OptimaPayBridge)
+// ============================================================================
+const transactions = new Map();
+
+// ============================================================================
 // Middleware
-app.use(cors()); // Allows requests from any frontend origin
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// ============================================================================
+app.use(
+  cors({
+    origin: CORS_ORIGIN === '*' ? '*' : CORS_ORIGIN.split(',').map((o) => o.trim()),
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+  })
+);
+app.use(express.json({ limit: '100kb' }));
 
-// Environment Variables
-const PORT = process.env.PORT || 3000;
-const API_KEY = process.env.OPTIMAPAY_API_KEY;
-const API_SECRET = process.env.OPTIMAPAY_API_SECRET;
-const ACCOUNT_ID = Number(process.env.OPTIMAPAY_ACCOUNT_ID) || 17;
+// ============================================================================
+// Helper Functions
+// ============================================================================
 
-const BASE_URL = 'https://optimapaybridge.co.ke/api/v2';
-
-// Helper: Normalize Kenyan phone numbers to 2547XXXXXXXX / 2541XXXXXXXX
-function formatKenyanPhone(phone) {
-  if (!phone) return null;
-  let cleaned = String(phone).replace(/\D/g, '');
-  if (cleaned.startsWith('0') && cleaned.length === 10) {
-    cleaned = '254' + cleaned.slice(1);
-  } else if ((cleaned.startsWith('7') || cleaned.startsWith('1')) && cleaned.length === 9) {
-    cleaned = '254' + cleaned;
+/**
+ * Validates Kenyan phone numbers accepted by OptimaPayBridge:
+ * e.g., 0718119601, 0110123456, 254718119601, or +254718119601 (max 20 chars)
+ */
+function validateAndNormalizePhone(rawPhone) {
+  if (typeof rawPhone !== 'string' && typeof rawPhone !== 'number') {
+    return { valid: false, error: 'Phone number is required and must be a string.' };
   }
-  return /^254[17]\d{8}$/.test(cleaned) ? cleaned : null;
-}
 
-// Helper: Safe fetch wrapper with timeout and JSON parsing
-async function callOptimaPay(endpoint, payload) {
-  if (!API_KEY || !API_SECRET) {
+  const cleaned = String(rawPhone).trim().replace(/[\s-]/g, '');
+
+  if (!cleaned || cleaned.length > 20) {
+    return { valid: false, error: 'Phone number must be between 1 and 20 characters.' };
+  }
+
+  const kenyanPhoneRegex = /^(?:\+?254|0)(?:7|1)\d{8}$/;
+  if (!kenyanPhoneRegex.test(cleaned)) {
     return {
-      ok: false,
-      status: 500,
-      data: { success: false, message: 'Server misconfiguration: Missing API credentials.' }
+      valid: false,
+      error: 'Invalid Kenyan mobile number. Use format 07XXXXXXXX, 01XXXXXXXX, or 2547XXXXXXXX.'
     };
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000); // 20s timeout
+  const normalized = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
+  return { valid: true, phone: normalized };
+}
 
+/**
+ * Validates whole KES amount between 1 and 1,000,000
+ */
+function validateAmount(rawAmount) {
+  const num = Number(rawAmount);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+    return { valid: false, error: 'Amount must be a whole integer value in KES.' };
+  }
+  if (num < 1 || num > 1000000) {
+    return { valid: false, error: 'Amount must be between KES 1 and KES 1,000,000.' };
+  }
+  return { valid: true, amount: num };
+}
+
+/**
+ * Calls OptimaPayBridge API with timeout and JSON error protection
+ */
+async function callOptimaApi(path, options = {}) {
+  if (!OPTIMA_API_KEY || OPTIMA_API_KEY === 'your_actual_api_key_here') {
+    const err = new Error('Server payment configuration is incomplete (missing API key).');
+    err.statusCode = 500;
+    err.code = 'SERVER_MISCONFIGURED';
+    throw err;
+  }
+
+  const url = `${OPTIMA_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+
+  let response;
   try {
-    const response = await fetch(`${BASE_URL}${endpoint}`, {
-      method: 'POST',
+    response = await fetch(url, {
+      ...options,
       headers: {
-        'X-API-Key': API_KEY,
-        'X-API-Secret': API_SECRET,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
+        Authorization: `Bearer ${OPTIMA_API_KEY}`,
+        Accept: 'application/json',
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.headers || {})
       },
-      body: JSON.stringify(payload),
-      signal: controller.signal
+      signal: AbortSignal.timeout(OPTIMA_TIMEOUT_MS)
     });
-
-    clearTimeout(timeout);
-
-    const rawText = await response.text();
-    let parsed;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      return {
-        ok: false,
-        status: 502,
-        data: {
-          success: false,
-          message: 'Invalid non-JSON response received from OptimaPay.',
-          raw: rawText.slice(0, 200)
-        }
-      };
-    }
-
-    return {
-      ok: response.ok && parsed.success !== false,
-      status: response.status,
-      data: parsed
-    };
-  } catch (err) {
-    clearTimeout(timeout);
-    const isTimeout = err.name === 'AbortError';
-    return {
-      ok: false,
-      status: isTimeout ? 504 : 502,
-      data: {
-        success: false,
-        message: isTimeout
-          ? 'OptimaPay gateway timed out. Please try again.'
-          : `Failed to reach OptimaPay gateway: ${err.message}`
-      }
-    };
+  } catch (networkErr) {
+    const isTimeout = networkErr.name === 'TimeoutError' || networkErr.name === 'AbortError';
+    const err = new Error(
+      isTimeout
+        ? 'Payment gateway timed out while processing the request.'
+        : 'Unable to reach OptimaPayBridge payment gateway.'
+    );
+    err.statusCode = isTimeout ? 504 : 502;
+    err.code = isTimeout ? 'GATEWAY_TIMEOUT' : 'GATEWAY_UNREACHABLE';
+    throw err;
   }
+
+  const rawText = await response.text();
+  let data;
+  try {
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    const err = new Error('Received an invalid non-JSON response from payment gateway.');
+    err.statusCode = 502;
+    err.code = 'INVALID_GATEWAY_RESPONSE';
+    throw err;
+  }
+
+  return { httpStatus: response.status, data };
 }
 
-// Health check route (useful for Render)
+// ============================================================================
+// Routes
+// ============================================================================
+
+/**
+ * Health check endpoint
+ */
 app.get('/', (req, res) => {
   res.status(200).json({
     success: true,
-    service: 'OptimaPay STK Push Relay',
-    endpoints: ['POST /pay', 'POST /status', 'GET /status/:checkout_request_id']
+    service: 'OptimaPayBridge Backend',
+    endpoints: {
+      initiatePayment: 'POST /pay',
+      checkStatus: 'GET /status/:reference'
+    }
   });
 });
 
-// ==========================================
-// 1. INITIATE STK PUSH: POST /pay
-// ==========================================
-app.post('/pay', async (req, res) => {
+/**
+ * 1. Initiate M-PESA STK Push
+ * Body: { "phone": "0718119601", "amount": 100, "order_id": "ORD-101" }
+ */
+app.post('/pay', async (req, res, next) => {
   try {
-    const { phone, amount, reference, description, payment_account_id } = req.body;
+    const { phone, amount, payment_account_id, order_id } = req.body || {};
 
-    // Validate phone
-    const formattedPhone = formatKenyanPhone(phone);
-    if (!formattedPhone) {
-      return res.status(400).json({
+    const phoneCheck = validateAndNormalizePhone(phone);
+    if (!phoneCheck.valid) {
+      return res.status(422).json({
         success: false,
-        message: 'Invalid phone number. Use format 2547XXXXXXXX, 07XXXXXXXX, or 01XXXXXXXX.'
+        error: 'VALIDATION_ERROR',
+        message: phoneCheck.error
       });
     }
 
-    // Validate amount
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount < 1) {
-      return res.status(400).json({
+    const amountCheck = validateAmount(amount);
+    if (!amountCheck.valid) {
+      return res.status(422).json({
         success: false,
-        message: 'Invalid amount. Minimum allowed amount is 1 KES.'
+        error: 'VALIDATION_ERROR',
+        message: amountCheck.error
       });
     }
 
-    const payload = {
-      payment_account_id: Number(payment_account_id) || ACCOUNT_ID,
-      phone: formattedPhone,
-      amount: numericAmount,
-      reference: reference || `ORD_${Date.now()}`,
-      description: description || 'M-Pesa STK Push Payment'
+    const accountId = payment_account_id !== undefined
+      ? Number(payment_account_id)
+      : DEFAULT_PAYMENT_ACCOUNT_ID;
+
+    if (!Number.isInteger(accountId) || accountId <= 0) {
+      return res.status(422).json({
+        success: false,
+        error: 'VALIDATION_ERROR',
+        message: 'A valid integer payment_account_id is required (in request body or .env).'
+      });
+    }
+
+    const { httpStatus, data } = await callOptimaApi('/payments', {
+      method: 'POST',
+      body: JSON.stringify({
+        payment_account_id: accountId,
+        phone: phoneCheck.phone,
+        amount: amountCheck.amount
+      })
+    });
+
+    if (httpStatus !== 202 || !data.success) {
+      if (data.reference) {
+        transactions.set(data.reference, {
+          reference: data.reference,
+          order_id: order_id || null,
+          status: 'failed',
+          amount: amountCheck.amount,
+          currency: 'KES',
+          phone: phoneCheck.phone,
+          payment_account_id: accountId,
+          failure_reason: data.error || data.message || 'STK initiation failed',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        });
+      }
+
+      const clientStatus = httpStatus === 401 ? 502 : (httpStatus >= 400 && httpStatus < 600 ? httpStatus : 502);
+
+      return res.status(clientStatus).json({
+        success: false,
+        error: httpStatus === 401 ? 'GATEWAY_AUTH_ERROR' : (data.error || 'PAYMENT_INITIATION_FAILED'),
+        message: httpStatus === 401
+          ? 'Payment gateway authentication failed. Please contact support.'
+          : (data.message || 'Unable to initiate M-PESA payment.'),
+        ...(data.reference ? { reference: data.reference } : {})
+      });
+    }
+
+    // HTTP 202 Accepted: STK Push sent, status is "pending" (do NOT mark paid yet)
+    const txData = data.data || {};
+    const record = {
+      reference: txData.reference,
+      order_id: order_id || null,
+      status: txData.status || 'pending',
+      amount: txData.amount ?? amountCheck.amount,
+      currency: txData.currency || 'KES',
+      phone: txData.phone || phoneCheck.phone,
+      payment_account_id: txData.payment_account_id ?? accountId,
+      mpesa_receipt: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
     };
 
-    const result = await callOptimaPay('/stkpush.php', payload);
+    if (record.reference) {
+      transactions.set(record.reference, record);
+    }
 
-    return res.status(result.ok ? 200 : result.status || 400).json({
-      ...result.data,
-      reference: payload.reference
+    return res.status(202).json({
+      success: true,
+      message: data.message || 'Payment request sent. Await the M-PESA prompt.',
+      data: record
     });
-  } catch (error) {
-    console.error('[/pay Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Internal server error while processing payment request.'
-    });
+  } catch (err) {
+    next(err);
   }
 });
 
-// ==========================================
-// 2. CHECK PAYMENT STATUS: POST /status
-// ==========================================
-app.post('/status', async (req, res) => {
+/**
+ * 2. Check Live Payment Status on OptimaPayBridge
+ * Uses GET /api/v1/payments/{reference} (works with API-... reference OR ws_CO_... checkout_request_id)
+ * Supports GET /status/:reference and GET /status?reference=API-...
+ */
+async function handleStatusCheck(req, res, next) {
   try {
-    const checkoutRequestId = req.body.checkout_request_id || req.body.checkoutRequestId;
+    const reference = (req.params.reference || req.query.reference || '').trim();
 
-    if (!checkoutRequestId || typeof checkoutRequestId !== 'string') {
+    if (!reference) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required parameter: checkout_request_id'
+        error: 'MISSING_REFERENCE',
+        message: 'Transaction reference is required (e.g., GET /status/API-CE2R1ZQOTCYOFPA7).'
       });
     }
 
-    const result = await callOptimaPay('/status.php', {
-      checkout_request_id: checkoutRequestId.trim()
-    });
+    if (reference.length > 100 || !/^[A-Za-z0-9_-]+$/.test(reference)) {
+      return res.status(422).json({
+        success: false,
+        error: 'INVALID_REFERENCE',
+        message: 'Invalid transaction reference format.'
+      });
+    }
 
-    return res.status(result.ok ? 200 : result.status || 400).json(result.data);
-  } catch (error) {
-    console.error('[/status Error]:', error);
-    return res.status(500).json({
+    const cached = transactions.get(reference) || {};
+
+    // Query OptimaPayBridge live status endpoint: GET /api/v1/payments/{reference}
+    const { httpStatus, data } = await callOptimaApi(
+      `/payments/${encodeURIComponent(reference)}`,
+      { method: 'GET' }
+    );
+
+    if (httpStatus === 200 && data && data.success && data.data) {
+      const remote = data.data;
+      const status = String(remote.status || 'pending').toLowerCase();
+
+      const record = {
+        ...cached,
+        id: remote.id ?? cached.id ?? null,
+        reference: remote.reference || reference,
+        order_id: cached.order_id || null,
+        status,
+        amount: remote.amount ?? cached.amount ?? null,
+        fee: remote.fee ?? null,
+        currency: remote.currency || cached.currency || 'KES',
+        phone: remote.phone || cached.phone || null,
+        payment_account_id: remote.payment_account_id ?? cached.payment_account_id ?? null,
+        checkout_request_id: remote.checkout_request_id || null,
+        merchant_request_id: remote.merchant_request_id || null,
+        mpesa_receipt: remote.mpesa_receipt || null,
+        result_code: remote.result_code ?? null,
+        result_desc: remote.result_desc || null,
+        failure_reason: status === 'failed' ? (remote.result_desc || 'Payment failed or was cancelled.') : null,
+        completed_at: remote.completed_at || null,
+        created_at: remote.created_at || cached.created_at || null,
+        updated_at: remote.updated_at || new Date().toISOString()
+      };
+
+      transactions.set(record.reference, record);
+
+      return res.status(200).json({
+        success: true,
+        paid: status === 'completed',
+        message:
+          status === 'completed'
+            ? 'Payment completed.'
+            : status === 'failed'
+              ? (remote.result_desc || 'Payment failed or was cancelled.')
+              : 'Payment is still pending confirmation.',
+        data: record
+      });
+    }
+
+    if (httpStatus === 404) {
+      return res.status(404).json({
+        success: false,
+        error: 'TRANSACTION_NOT_FOUND',
+        message: data.message || `No transaction found for reference ${reference}.`
+      });
+    }
+
+    const clientStatus = httpStatus === 401 ? 502 : (httpStatus >= 400 && httpStatus < 600 ? httpStatus : 502);
+    return res.status(clientStatus).json({
       success: false,
-      message: 'Internal server error while checking payment status.'
+      error: httpStatus === 401 ? 'GATEWAY_AUTH_ERROR' : (data.error || 'STATUS_CHECK_FAILED'),
+      message: httpStatus === 401
+        ? 'Payment gateway authentication failed.'
+        : (data.message || 'Unable to retrieve transaction status from payment gateway.')
     });
+  } catch (err) {
+    next(err);
   }
+}
+
+app.get('/status', handleStatusCheck);
+app.get('/status/:reference', handleStatusCheck);
+
+// ============================================================================
+// 404 & Global Error Handlers
+// ============================================================================
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'NOT_FOUND',
+    message: `Route ${req.method} ${req.originalUrl} does not exist.`
+  });
 });
 
-// Optional GET alias for easy browser/fetch status checks
-app.get('/status/:checkout_request_id', async (req, res) => {
-  try {
-    const { checkout_request_id } = req.params;
-    const result = await callOptimaPay('/status.php', {
-      checkout_request_id: checkout_request_id.trim()
-    });
-    return res.status(result.ok ? 200 : result.status || 400).json(result.data);
-  } catch (error) {
-    console.error('[GET /status Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Internal server error while checking payment status.'
-    });
-  }
-});
-
-// Handle malformed JSON bodies cleanly
 app.use((err, req, res, next) => {
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return res.status(400).json({
       success: false,
+      error: 'INVALID_JSON',
       message: 'Malformed JSON in request body.'
     });
   }
-  next(err);
-});
 
-// 404 Catch-all
-app.use((req, res) => {
-  res.status(404).json({
+  console.error('[SERVER ERROR]', err);
+
+  const statusCode = err.statusCode || 500;
+  res.status(statusCode).json({
     success: false,
-    message: `Route ${req.method} ${req.originalUrl} not found.`
+    error: err.code || 'INTERNAL_SERVER_ERROR',
+    message: statusCode === 500
+      ? 'An unexpected internal server error occurred.'
+      : err.message
   });
 });
 
+// ============================================================================
+// Start Server
+// ============================================================================
 app.listen(PORT, () => {
-  console.log(`OptimaPay server running on port ${PORT}`);
+  console.log(`Server running on http://localhost:${PORT}`);
 });
